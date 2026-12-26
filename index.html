@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src https://*.supabase.co; base-uri 'none'; form-action 'none'">
+<title>Ape Hunt reports</title>
+<style>
+  body{margin:0;background:#111;color:#eee;font:16px/1.45 system-ui,sans-serif}
+  main{max-width:640px;margin:0 auto;padding:16px}
+  h1{font-size:22px}
+  input,button{font:inherit;border-radius:8px;border:1px solid #444;padding:10px 12px;background:#222;color:#eee}
+  input{display:block;width:100%;box-sizing:border-box;margin:8px 0}
+  button{cursor:pointer}
+  button.on{background:#c0392b;border-color:#c0392b}
+  .row{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+  .card{background:#1b1b1b;border:1px solid #333;border-radius:10px;padding:12px;margin:10px 0}
+  .card b{font-size:18px}
+  .dim{color:#999;font-size:13px;overflow-wrap:anywhere}
+  #msg{color:#ffb4a8}
+</style>
+</head>
+<body>
+<main>
+  <h1>Ape Hunt reports</h1>
+  <p id="msg" role="status"></p>
+
+  <form id="login" hidden>
+    <input id="email" type="email" placeholder="Email" autocomplete="username" required>
+    <input id="password" type="password" placeholder="Password" autocomplete="current-password" required>
+    <button type="submit">Sign in</button>
+  </form>
+
+  <section id="app" hidden>
+    <div class="row">
+      <button id="tabNew" class="on">New</button>
+      <button id="tabDone">Done</button>
+      <button id="refresh">Refresh</button>
+      <button id="logout">Sign out</button>
+    </div>
+    <div id="list"></div>
+  </section>
+</main>
+
+<script>
+// ---- PUT YOUR TWO SUPABASE VALUES HERE (between the quotes) ----
+const SUPABASE_URL = "https://flnkoddfgvgdtplzxmrk.supabase.co";  // looks like https://abcdefgh.supabase.co
+const PUBLISHABLE_KEY = "sb_publishable_-PiEkUHKykIL8BWURZQTGw_Dh6FFn5x";  // starts with sb_publishable_
+// Never put a key that starts with sb_secret_ in this file. The page is public.
+// -----------------------------------------------------------------
+
+const $ = id => document.getElementById(id);
+const REASONS = {bullying:"Bullying or harassment", hate:"Hate speech", sexual:"Sexual behaviour",
+                 threats:"Threats", cheating:"Cheating", other:"Something else"};
+let session = null, showDone = false;
+try { session = JSON.parse(sessionStorage.getItem("s")); } catch (e) {}
+
+const say = t => { $("msg").textContent = t || ""; };
+const base = () => SUPABASE_URL.trim().replace(/\/+$/, "");
+
+function show() {
+  $("login").hidden = !!session;
+  $("app").hidden = !session;
+}
+function signOut(why) {
+  session = null;
+  sessionStorage.removeItem("s");
+  $("list").textContent = "";
+  show();
+  say(why);
+}
+async function auth(grant, body) {
+  const r = await fetch(base() + "/auth/v1/token?grant_type=" + grant, {
+    method: "POST",
+    headers: {apikey: PUBLISHABLE_KEY, "Content-Type": "application/json"},
+    body: JSON.stringify(body)
+  });
+  if (!r.ok) return false;
+  const j = await r.json();
+  session = {access: j.access_token, refresh: j.refresh_token};
+  sessionStorage.setItem("s", JSON.stringify(session));
+  return true;
+}
+async function api(path, options = {}, retried = false) {
+  const r = await fetch(base() + "/rest/v1/" + path, {...options, headers: {
+    apikey: PUBLISHABLE_KEY, Authorization: "Bearer " + session.access,
+    "Content-Type": "application/json", ...(options.headers || {})
+  }});
+  if (r.status === 401) {
+    if (!retried && await auth("refresh_token", {refresh_token: session.refresh})) return api(path, options, true);
+    signOut("Please sign in again.");
+    throw new Error("signed out");
+  }
+  if (!r.ok) throw new Error("Error " + r.status);
+  return r;
+}
+
+// Everything in a report was typed by someone else, so it is only ever shown as plain text.
+function el(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text !== undefined) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+}
+function card(r, times) {
+  const c = el("div", undefined, "card");
+  c.append(el("b", r.reported_name || "Someone not listed"));
+  c.append(el("div", REASONS[r.reason] || r.reason));
+  c.append(el("div", "Reported by " + r.reporter_name + " on " + new Date(r.created_at).toLocaleString()));
+  if (times > 1) c.append(el("div", "This player appears in " + times + " reports."));
+  c.append(el("div", "Their ID: " + (r.reported_id || "none"), "dim"));
+  c.append(el("div", "Reporter ID: " + r.reporter_id, "dim"));
+  c.append(el("div", "Room: " + (r.room_code || "none") + " · Version: " + (r.game_version || "?"), "dim"));
+  const row = el("div", undefined, "row");
+  const done = el("button", r.handled ? "Move back to New" : "Mark done");
+  done.addEventListener("click", () => change("PATCH", r.id, {handled: !r.handled}));
+  const del = el("button", "Delete");
+  del.addEventListener("click", () => {
+    // Two taps to delete, so a slip does not lose a report.
+    if (del.classList.contains("on")) change("DELETE", r.id);
+    else { del.classList.add("on"); del.textContent = "Tap again to delete"; }
+  });
+  row.append(done, del);
+  c.append(row);
+  return c;
+}
+async function load() {
+  say("Loading…");
+  try {
+    // The newest 500 reports.
+    const rows = await (await api("reports?select=*&order=created_at.desc&limit=500")).json();
+    const count = {};
+    rows.forEach(r => { if (r.reported_id) count[r.reported_id] = (count[r.reported_id] || 0) + 1; });
+    const shown = rows.filter(r => r.handled === showDone);
+    $("list").textContent = "";
+    shown.forEach(r => $("list").append(card(r, count[r.reported_id])));
+    if (!shown.length) $("list").append(el("p", showDone ? "Nothing marked done yet." : "No new reports."));
+    say("");
+  } catch (e) { if (session) say("Could not load reports. " + e.message); }
+}
+async function change(method, id, body) {
+  try {
+    const r = await api("reports?id=eq." + encodeURIComponent(id), {
+      method, body: body && JSON.stringify(body), headers: {Prefer: "return=representation"}
+    });
+    const changed = await r.json();
+    await load();
+    if (!changed.length) say("Nothing changed. Is your login on the admins list?");
+  } catch (e) { if (session) say("That did not work. " + e.message); }
+}
+
+$("login").addEventListener("submit", async ev => {
+  ev.preventDefault();
+  say("Signing in…");
+  try {
+    if (!await auth("password", {email: $("email").value, password: $("password").value}))
+      return say("Wrong email or password.");
+    $("password").value = "";
+    show();
+    load();
+  } catch (e) { say("Could not reach the database. Check the address in the file."); }
+});
+$("logout").addEventListener("click", () => signOut(""));
+$("refresh").addEventListener("click", load);
+for (const [id, done] of [["tabNew", false], ["tabDone", true]]) {
+  $(id).addEventListener("click", () => {
+    showDone = done;
+    $("tabNew").classList.toggle("on", !done);
+    $("tabDone").classList.toggle("on", done);
+    load();
+  });
+}
+
+if (!SUPABASE_URL || !PUBLISHABLE_KEY) say("Not set up yet: the two Supabase values are missing from this file.");
+else if (PUBLISHABLE_KEY.startsWith("sb_secret_")) say("STOP: that is a secret key. Remove it and use the publishable one.");
+else { show(); if (session) load(); }
+</script>
+</body>
+</html>
